@@ -129,7 +129,7 @@ export default class ModuleInstance extends InstanceBase<ModuleTypes> {
 	initUDP(host: string = this.#config.host, port: number = this.#config.port): void {
 		if (!host) {
 			this.#statusManager.updateStatus(InstanceStatus.BadConfig, 'No host')
-			throw new Error('No Host')
+			return
 		}
 		if (this.#socket) {
 			this.#socket.removeAllListeners()
@@ -169,6 +169,7 @@ export default class ModuleInstance extends InstanceBase<ModuleTypes> {
 	 * @param signal Abort signal from the action context, so a request that is no longer wanted never reaches the wire
 	 */
 	async send(data: string, priority = 0, signal?: AbortSignal, timeout = LISTEN_TIMEOUT): Promise<string> {
+		if (!this.#config.host) throw new Error('No host configured')
 		return this.#queue.add(
 			async ({ signal }) => {
 				return new Promise<string>((resolve, reject) => {
