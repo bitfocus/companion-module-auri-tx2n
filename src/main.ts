@@ -36,7 +36,8 @@ export default class ModuleInstance extends InstanceBase<ModuleTypes> {
 	#queue = new PQueue({ concurrency: 1 })
 	#controller = new AbortController()
 	#statusManager = new StatusManager(this, { status: InstanceStatus.Connecting, message: 'Initialising' }, 2000)
-	#socket!: UDPHelper
+	/** Undefined until a host is configured, and again once it is cleared */
+	#socket: UDPHelper | undefined
 	#pollTimer: NodeJS.Timeout | undefined = undefined
 	#meterTimer: NodeJS.Timeout | undefined = undefined
 	/** Ids of the feedback instances that read output levels. Metering only runs while this is non-empty */
@@ -92,10 +93,7 @@ export default class ModuleInstance extends InstanceBase<ModuleTypes> {
 		this.#controller.abort()
 		this.#statusManager.destroy()
 		this.#queue.clear()
-		if (this.#socket) {
-			this.#socket.removeAllListeners()
-			this.#socket.destroy()
-		}
+		this.#closeSocket()
 	}
 
 	async configUpdated(config: ModuleConfig): Promise<void> {
@@ -126,32 +124,38 @@ export default class ModuleInstance extends InstanceBase<ModuleTypes> {
 		}
 	}
 
+	/** Close the socket, so nothing from an old config can still reach the status or the log */
+	#closeSocket(): void {
+		if (!this.#socket) return
+		this.#socket.removeAllListeners()
+		this.#socket.destroy()
+		this.#socket = undefined
+	}
+
 	initUDP(host: string = this.#config.host, port: number = this.#config.port): void {
+		this.#closeSocket()
 		if (!host) {
 			this.#statusManager.updateStatus(InstanceStatus.BadConfig, 'No host')
 			return
 		}
-		if (this.#socket) {
-			this.#socket.removeAllListeners()
-			this.#socket.destroy()
-		}
-		this.#socket = new UDPHelper(host, port)
-		this.#socket.addListener('data', (msg, rinfo): void => {
+		const socket = new UDPHelper(host, port)
+		this.#socket = socket
+		socket.addListener('data', (msg, rinfo): void => {
 			if (rinfo.address !== host) {
 				this.log('warn', `Message recieved from unknown host: ${rinfo.address}:${rinfo.port}\n${msg}`)
 			} else {
 				this.debug(`Message recieved from host: ${rinfo.address}:${rinfo.port}\n${msg}`)
-				this.#socket.emit('response', msg.toString())
+				socket.emit('response', msg.toString())
 			}
 		})
-		this.#socket.addListener('error', (err): void => {
+		socket.addListener('error', (err): void => {
 			this.log('error', err.message)
 			this.debug(err)
 		})
-		this.#socket.addListener('status_change', (status, message): void => {
+		socket.addListener('status_change', (status, message): void => {
 			this.#statusManager.updateStatus(status, message)
 		})
-		this.#socket.addListener('listening', (): void => {
+		socket.addListener('listening', (): void => {
 			this.#statusManager.updateStatus(InstanceStatus.Connecting, 'Listening')
 			this.startPolling().catch(() => {})
 
@@ -173,37 +177,42 @@ export default class ModuleInstance extends InstanceBase<ModuleTypes> {
 		return this.#queue.add(
 			async ({ signal }) => {
 				return new Promise<string>((resolve, reject) => {
+					const socket = this.#socket
+					if (!socket) {
+						reject(new Error('No host configured'))
+						return
+					}
 					if (signal?.aborted) {
 						reject(new Error(`Message send aborted: ${data}`))
 						return
 					}
 					const abortHandler = () => {
 						clearTimeout(timeoutId)
-						this.#socket.removeListener('response', responseHandler)
+						socket.removeListener('response', responseHandler)
 						reject(new Error(`Message send aborted: ${data}`))
 					}
 
 					const responseHandler: (msg: string) => void = (msg: string) => {
 						clearTimeout(timeoutId)
-						this.#socket.removeListener('response', responseHandler)
+						socket.removeListener('response', responseHandler)
 						signal?.removeEventListener('abort', abortHandler)
 						resolve(msg)
 					}
 
 					const timeoutId: NodeJS.Timeout = setTimeout(() => {
-						this.#socket.removeListener('response', responseHandler)
+						socket.removeListener('response', responseHandler)
 						signal?.removeEventListener('abort', abortHandler)
 						reject(new Error('Response timeout'))
 					}, timeout)
 
 					// Listen for the response
-					this.#socket.once('response', responseHandler)
+					socket.once('response', responseHandler)
 					signal?.addEventListener('abort', abortHandler)
 
 					// Send the data
-					this.#socket.sendAsync(data + '\r').catch((err) => {
+					socket.sendAsync(data + '\r').catch((err) => {
 						clearTimeout(timeoutId)
-						this.#socket.removeListener('response', responseHandler)
+						socket.removeListener('response', responseHandler)
 						signal?.removeEventListener('abort', abortHandler)
 						if (err instanceof Error) {
 							reject(err)
@@ -360,7 +369,12 @@ export default class ModuleInstance extends InstanceBase<ModuleTypes> {
 
 	async startMetering(): Promise<void> {
 		if (this.#meterTimer) clearTimeout(this.#meterTimer)
-		if (this.#controller.signal.aborted || this.#config.model !== 'TX2N' || this.#meterSubscriptions.size === 0) {
+		if (
+			this.#controller.signal.aborted ||
+			!this.#config.host ||
+			this.#config.model !== 'TX2N' ||
+			this.#meterSubscriptions.size === 0
+		) {
 			this.#metering = false
 			return
 		}

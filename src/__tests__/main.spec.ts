@@ -4,7 +4,10 @@ import { InstanceStatus } from '@companion-module/base'
 import ModuleInstance from '../main.js'
 import type { ModuleConfig } from '../config.js'
 
-type FakeSocket = EventEmitter & { sendAsync: ReturnType<typeof vi.fn<(msg: string) => Promise<void>>> }
+type FakeSocket = EventEmitter & {
+	sendAsync: ReturnType<typeof vi.fn<(msg: string) => Promise<void>>>
+	destroyed: boolean
+}
 
 const sockets = vi.hoisted(() => [] as FakeSocket[])
 
@@ -30,7 +33,12 @@ vi.mock('@companion-module/base', async (importOriginal) => {
 			super()
 			sockets.push(this)
 		}
-		destroy(): void {}
+		destroyed = false
+		/** The real one throws when destroyed twice, as its dgram socket is already closed */
+		destroy(): void {
+			if (this.destroyed) throw new Error('Not running')
+			this.destroyed = true
+		}
 	}
 	return { ...actual, InstanceBase, UDPHelper }
 })
@@ -207,5 +215,37 @@ describe('no host configured', () => {
 		await vi.advanceTimersByTimeAsync(0)
 		expect(socket.sendAsync).not.toHaveBeenCalled()
 		await settled
+	})
+
+	it('closes the old socket once the host is cleared, so it can no longer change the status', async () => {
+		const updateStatus = vi.spyOn(instance, 'updateStatus')
+		await instance.init(CONFIG)
+		const socket = sockets[sockets.length - 1]
+
+		await instance.configUpdated({ ...CONFIG, host: '' })
+		expect(socket.destroyed).toBe(true)
+
+		socket.emit('status_change', InstanceStatus.Ok, null)
+		await vi.advanceTimersByTimeAsync(2000)
+		expect(updateStatus).toHaveBeenLastCalledWith(InstanceStatus.BadConfig, 'No host')
+		// afterEach then destroys the instance, which must not close the socket a second time
+	})
+
+	/**
+	 * Companion runs a level feedback's callback as soon as the definitions are set, which subscribes it to metering.
+	 * With no host every round would fail: an error logged ten times a second, and Bad Config replaced by Unknown Error.
+	 */
+	it('does not meter, so a level feedback neither logs errors nor hides the bad config', async () => {
+		const updateStatus = vi.spyOn(instance, 'updateStatus')
+		const log = vi.spyOn(instance, 'log')
+		const send = vi.spyOn(instance, 'send')
+		await instance.init({ ...CONFIG, host: '' })
+
+		instance.subscribeMetering('fb-a')
+		await vi.advanceTimersByTimeAsync(2000)
+
+		expect(send).not.toHaveBeenCalled()
+		expect(log).not.toHaveBeenCalledWith('error', expect.anything())
+		expect(updateStatus).toHaveBeenLastCalledWith(InstanceStatus.BadConfig, 'No host')
 	})
 })
