@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { EventEmitter } from 'node:events'
+import { InstanceStatus } from '@companion-module/base'
 import ModuleInstance from '../main.js'
 import type { ModuleConfig } from '../config.js'
 
@@ -158,6 +159,53 @@ describe('send', () => {
 		expect(socket.sendAsync).toHaveBeenCalledTimes(1)
 
 		controller.abort()
+		await settled
+	})
+})
+
+describe('no host configured', () => {
+	let instance: ModuleInstance
+
+	beforeEach(() => {
+		vi.useFakeTimers()
+		instance = new ModuleInstance({})
+	})
+	afterEach(async () => {
+		await instance.destroy()
+		vi.useRealTimers()
+	})
+
+	it('still sets the definitions, opens no socket, and reports a bad config', async () => {
+		const updateStatus = vi.spyOn(instance, 'updateStatus')
+		const setActionDefinitions = vi.spyOn(instance, 'setActionDefinitions')
+		const setVariableDefinitions = vi.spyOn(instance, 'setVariableDefinitions')
+		const opened = sockets.length
+
+		await instance.init({ ...CONFIG, host: '' })
+		await expect(instance.configUpdated({ ...CONFIG, host: '' })).resolves.toBeUndefined()
+
+		expect(sockets.length).toBe(opened)
+		expect(setActionDefinitions).toHaveBeenCalled()
+		expect(setVariableDefinitions).toHaveBeenCalled()
+		// The status manager throttles updates by 2 s
+		await vi.advanceTimersByTimeAsync(2000)
+		expect(updateStatus).toHaveBeenLastCalledWith(InstanceStatus.BadConfig, 'No host')
+	})
+
+	it('rejects a send with a clear error', async () => {
+		await instance.init({ ...CONFIG, host: '' })
+
+		await expect(instance.send('GET SYSTEM STATUS')).rejects.toThrow('No host configured')
+	})
+
+	it('does not send through the old socket once the host is cleared', async () => {
+		await instance.init(CONFIG)
+		const socket = sockets[sockets.length - 1]
+
+		await instance.configUpdated({ ...CONFIG, host: '' })
+		const settled = expect(instance.send('GET SYSTEM STATUS')).rejects.toThrow('No host configured')
+		await vi.advanceTimersByTimeAsync(0)
+		expect(socket.sendAsync).not.toHaveBeenCalled()
 		await settled
 	})
 })
